@@ -24,12 +24,12 @@ KVIAR_HOME defaults to ~/.kviar.
 ## Setup
 
 ```bash
-git clone https://github.com/Blutsh/kviar.git
-export PATH="$PWD/kviar:$PATH"                  # add to ~/.bashrc to keep it
+git clone https://github.com/Blutsh/kviar.git && cd kviar
+go build                                        # then put this folder on your PATH, or use: go install
 mkdir -p ~/.kviar
 printf 'Acme\nJohn Smith\n' > ~/.kviar/default  # words to redact, one per line
 kviar -v notes.txt                              # writes notes.redacted.txt
 kviar -r notes.redacted.txt                     # writes notes.restored.txt
 ```
 
-Needs bash, awk and `sha256sum` or `shasum`. The first run creates `~/.kviar/key`; back it up, restore needs it.
+Needs Go 1.21+ to build, nothing to run. The first run creates `~/.kviar/key`; back it up, restore needs it.

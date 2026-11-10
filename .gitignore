@@ -1,2 +1,4 @@
 *.redacted.txt
 *.restored.txt
+/kviar
+/kviar.exe
