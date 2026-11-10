@@ -1,0 +1,235 @@
+#!/usr/bin/env bash
+# kviar - reversible word redaction for .txt files. See README.md.
+set -euo pipefail
+export LC_ALL=C # byte semantics: the same word gives the same token on every machine
+
+KVIAR_HOME="${KVIAR_HOME:-$HOME/.kviar}"
+PREFIX="KV_"
+
+usage() {
+  cat <<EOF
+Usage: kviar [-v] [-r] [-i] [-f] [-s SCOPE]... [-w WORDFILE]... FILE.txt...
+
+Redact listed words in FILE.txt into FILE.redacted.txt, or restore them.
+
+  -r           restore (writes FILE.restored.txt); pass the same -i/-s/-w as when redacting
+  -i           also scramble IPv4 addresses into other IPv4 addresses
+  -v           print hits per word on stderr
+  -s SCOPE     also load \$KVIAR_HOME/SCOPE (repeatable)
+  -w WORDFILE  also load this word file (repeatable)
+  -f           overwrite an existing output file
+  -h           show this help
+
+\$KVIAR_HOME/default is always loaded when present.
+KVIAR_HOME defaults to ~/.kviar (currently: $KVIAR_HOME).
+EOF
+}
+
+die() {
+  echo "kviar: $*" >&2
+  exit 1
+}
+
+# --- options ---------------------------------------------------------------
+restore=0 verbose=0 force=0 ips=0
+lists=()
+add_list() {
+  [ -f "$1" ] || die "word list not found: $1"
+  lists+=("$1")
+}
+if [ -f "$KVIAR_HOME/default" ]; then add_list "$KVIAR_HOME/default"; fi
+
+while getopts ":vrifs:w:h" opt; do
+  case "$opt" in
+    v) verbose=1 ;;
+    r) restore=1 ;;
+    i) ips=1 ;;
+    f) force=1 ;;
+    s) add_list "$KVIAR_HOME/$OPTARG" ;;
+    w) add_list "$OPTARG" ;;
+    h) usage; exit 0 ;;
+    :) die "option -$OPTARG needs an argument" ;;
+    *) usage >&2; exit 2 ;;
+  esac
+done
+shift $((OPTIND - 1))
+if [ $# -eq 0 ]; then usage >&2; exit 2; fi
+
+# --- key -------------------------------------------------------------------
+keyfile="$KVIAR_HOME/key"
+if [ ! -s "$keyfile" ]; then
+  [ "$restore" = 0 ] || die "no key at $keyfile: cannot restore"
+  mkdir -p "$KVIAR_HOME"
+  (umask 077; head -c 32 /dev/urandom | od -An -tx1 | tr -d ' \n' > "$keyfile")
+  echo "kviar: generated key $keyfile (keep a backup: restore needs it)" >&2
+fi
+key=$(tr -d ' \r\n' < "$keyfile")
+
+# --- hash inputs -----------------------------------------------------------
+# Everything to hash is written as one small file under $tmp/h, so that a
+# single sha256 process hashes it all (one process per word is slow on Windows).
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+mkdir "$tmp/h"
+
+# Words: normalise the lists, one "key:word" file per distinct word.
+: > "$tmp/words" # word length, lowercased word, listed spelling
+if [ ${#lists[@]} -gt 0 ]; then
+  KVIAR_KEY="$key" awk -v dir="$tmp/h" '
+    FNR == 1 { sub(/^\357\273\277/, "") }                    # UTF-8 BOM
+    { sub(/\r$/, ""); gsub(/^[ \t]+|[ \t]+$/, "") }
+    $0 == "" || /^#/ { next }
+    {
+      low = tolower($0)
+      if (low in seen) next
+      seen[low] = 1
+      f = sprintf("%s/w%06d", dir, ++n)
+      printf "%s:%s", ENVIRON["KVIAR_KEY"], low > f
+      close(f)
+      print length(low) "\t" low "\t" $0
+    }
+  ' "${lists[@]}" > "$tmp/words"
+fi
+[ -s "$tmp/words" ] || [ "$ips" = 1 ] ||
+  die "nothing to redact: fill $KVIAR_HOME/default, or pass -s, -w or -i"
+
+# IPs: 16 hashes per octet position, enough to derive a permutation of 0..255.
+if [ "$ips" = 1 ]; then
+  KVIAR_KEY="$key" awk -v dir="$tmp/h" 'BEGIN {
+    for (p = 1; p <= 4; p++) for (b = 0; b < 16; b++) {
+      f = sprintf("%s/i%d%02d", dir, p, b)
+      printf "%s:ip:%d:%d", ENVIRON["KVIAR_KEY"], p, b > f
+      close(f)
+    }
+  }'
+fi
+
+if command -v sha256sum > /dev/null 2>&1; then sha=(sha256sum); else sha=(shasum -a 256); fi
+(cd "$tmp/h" && printf '%s\n' * | xargs "${sha[@]}") |
+  awk '{ sub(/^\*/, "", $2); print $2 "\t" $1 }' > "$tmp/hashes" # file name, hash
+
+# --- maps ------------------------------------------------------------------
+# Word map: token hash, word length, lowercased word, listed spelling; longest first.
+tab=$(printf '\t')
+awk -F '\t' '/^w/ { print substr($2, 1, 8) }' "$tmp/hashes" | paste - "$tmp/words" |
+  sort -t "$tab" -k2,2nr > "$tmp/map"
+dup=$(cut -f1 "$tmp/map" | sort | uniq -d)
+[ -z "$dup" ] || die "token collision on $PREFIX$dup: two words share a token"
+
+# IP map: octet position, octet, scrambled octet. Each hash is cut into 16
+# sort keys; the rank of a key within its position is the octet it maps from.
+ipmap=""
+if [ "$ips" = 1 ]; then
+  ipmap="$tmp/ipmap"
+  awk -F '\t' '/^i/ {
+    p = substr($1, 2, 1); b = substr($1, 3) + 0
+    for (j = 0; j < 16; j++) printf "%s\t%s\t%03d\n", p, substr($2, 4 * j + 1, 4), b * 16 + j
+  }' "$tmp/hashes" | sort | awk -F '\t' '{ print $1 "\t" (rank[$1]++) "\t" ($3 + 0) }' > "$ipmap"
+fi
+
+# --- engine: one awk program for both directions ---------------------------
+# (No apostrophes inside: the program is a single-quoted shell string.)
+engine='
+BEGIN {
+  wordchars = "abcdefghijklmnopqrstuvwxyz0123456789_"
+  bom = "\357\273\277"
+  while ((getline row < map) > 0) {
+    split(row, col, "\t")
+    n++
+    name[n] = col[4]
+    if (restore) { pat[n] = tolower(prefix col[1]); rep[n] = col[4] }
+    else         { pat[n] = col[3];                 rep[n] = prefix col[1] }
+  }
+  if (ipmap != "") while ((getline row < ipmap) > 0) {
+    split(row, col, "\t")
+    if (restore) ip[col[1], col[3]] = col[2]
+    else         ip[col[1], col[2]] = col[3]
+  }
+}
+
+function isword(c) { return c != "" && index(wordchars, c) > 0 }
+
+# Replace each occurrence of p (lowercase) in line with r, ignoring case.
+# When redacting, a hit must not continue a word on either side. When
+# restoring, tokens are replaced wherever they appear.
+function replace(line, p, r, i,    low, plen, out, copied, start, off, pos, pre, post) {
+  low = tolower(line); plen = length(p); out = ""; copied = 1; start = 1
+  while ((off = index(substr(low, start), p)) > 0) {
+    pos = start + off - 1
+    pre = (pos > 1) ? substr(low, pos - 1, 1) : ""
+    post = substr(low, pos + plen, 1)
+    if (restore || (!(isword(pre) && isword(substr(p, 1, 1))) &&
+                    !(isword(post) && isword(substr(p, plen, 1))))) {
+      out = out substr(line, copied, pos - copied) r
+      copied = start = pos + plen
+      hits[i]++
+    } else start = pos + 1
+  }
+  return out substr(line, copied)
+}
+
+# Map each IPv4 address in line through the octet tables. A dotted quad that
+# is part of a longer dotted number (1.2.3.4.5) or has an octet above 255 is
+# left alone.
+function scramble(line,    out, before, cand, rest, o, k, ok) {
+  out = ""
+  while (match(line, /[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+/)) {
+    before = out substr(line, 1, RSTART - 1)
+    cand = substr(line, RSTART, RLENGTH)
+    rest = substr(line, RSTART + RLENGTH)
+    ok = (before !~ /[0-9]\.$/ && rest !~ /^\.[0-9]/)
+    split(cand, o, ".")
+    for (k = 1; k <= 4; k++) if (length(o[k]) > 3 || o[k] + 0 > 255) ok = 0
+    if (ok) {
+      cand = ip[1, o[1] + 0] "." ip[2, o[2] + 0] "." ip[3, o[3] + 0] "." ip[4, o[4] + 0]
+      iphits++
+    }
+    out = before cand
+    line = rest
+  }
+  return out line
+}
+
+NR == 1 && index($0, bom) == 1 { printf "%s", bom; $0 = substr($0, 4) }
+{
+  line = $0
+  if (ipmap != "" && restore) line = scramble(line)   # undo in reverse order
+  for (i = 1; i <= n; i++) line = replace(line, pat[i], rep[i], i)
+  if (ipmap != "" && !restore) line = scramble(line)
+  print line
+}
+
+END {
+  if (!verbose) exit
+  sorter = "sort -rn >&2"
+  for (i = 1; i <= n; i++) if (hits[i]) {
+    printf "%6d  %s\n", hits[i], name[i] | sorter
+    total += hits[i]
+  }
+  if (iphits) printf "%6d  (IPv4 addresses)\n", iphits | sorter
+  close(sorter)
+  printf "%6d  total\n", total + iphits > "/dev/stderr"
+}
+'
+
+# --- files -----------------------------------------------------------------
+for f in "$@"; do
+  [ -f "$f" ] || die "file not found: $f"
+  case "$f" in
+    *.txt) ;;
+    *) die "only .txt files are supported: $f" ;;
+  esac
+  tr -d '\000' < "$f" | cmp -s - "$f" ||
+    die "not UTF-8/ASCII text (NUL bytes found, UTF-16?): $f"
+
+  base="${f%.txt}"
+  if [ "$restore" = 1 ]; then out="${base%.redacted}.restored.txt"; else out="$base.redacted.txt"; fi
+  [ ! -e "$out" ] || [ "$force" = 1 ] || die "output exists (use -f to overwrite): $out"
+
+  if [ "$verbose" = 1 ]; then echo "$f:" >&2; fi
+  # BINMODE=3 stops gawk on Windows from dropping the CR of CRLF line ends.
+  awk -v BINMODE=3 -v map="$tmp/map" -v ipmap="$ipmap" -v prefix="$PREFIX" \
+    -v restore="$restore" -v verbose="$verbose" "$engine" "$f" > "$tmp/out"
+  mv "$tmp/out" "$out"
+  echo "$out"
+done
