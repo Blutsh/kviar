@@ -1,13 +1,17 @@
 package main
 
 import (
+	"bufio"
 	"bytes"
 	"errors"
+	"io"
 	"os"
 	"path/filepath"
 	"regexp"
 	"strings"
+	"syscall"
 	"testing"
+	"time"
 )
 
 var (
@@ -46,10 +50,15 @@ func read(t *testing.T, path string) string {
 	return string(data)
 }
 
-// kviar runs the command and returns what it printed.
+// kviar runs the command with an empty standard input and returns what it printed.
 func kviar(args ...string) (stdout, stderr string, err error) {
+	return pipe("", args...)
+}
+
+// pipe runs the command with input on its standard input.
+func pipe(input string, args ...string) (stdout, stderr string, err error) {
 	var o, e bytes.Buffer
-	err = run(args, &o, &e)
+	err = run(args, strings.NewReader(input), &o, &e)
 	return o.String(), e.String(), err
 }
 
@@ -207,18 +216,132 @@ func TestKey(t *testing.T) {
 func TestRejectedInput(t *testing.T) {
 	newHome(t, "Acme")
 	dir := t.TempDir()
-	fails(t, "only .txt", write(t, filepath.Join(dir, "notes.md"), "Acme\n"))
+	fails(t, "NUL bytes", write(t, filepath.Join(dir, "logo.png"), "\x89PNG\r\n\x1a\n\x00\x00\x00\rAcme"))
 	fails(t, "NUL bytes", write(t, filepath.Join(dir, "utf16.txt"), "A\x00c\x00m\x00e\x00"))
+	// Past the first 8000 bytes a file counts as text, but a NUL still stops it.
+	fails(t, "NUL bytes", write(t, filepath.Join(dir, "late.log"), strings.Repeat("Acme\n", 2000)+"\x00"))
 	fails(t, "nothere.txt", filepath.Join(dir, "nothere.txt"))
-	if _, _, err := kviar(); !errors.Is(err, errUsage) {
-		t.Errorf("no arguments: got %v, want a usage error", err)
-	}
 	if _, _, err := kviar("-x", "a.txt"); !errors.Is(err, errUsage) {
 		t.Errorf("unknown flag: got %v, want a usage error", err)
 	}
 
 	newHome(t) // no default list
 	fails(t, "nothing to redact", write(t, filepath.Join(dir, "a.txt"), "Acme\n"))
+}
+
+func TestAnyTextFile(t *testing.T) {
+	newHome(t, "Acme")
+	dir := t.TempDir()
+	for _, c := range []struct{ in, redacted, restored string }{
+		{"report.md", "report.redacted.md", "report.restored.md"},
+		{"data.csv", "data.redacted.csv", "data.restored.csv"},
+		{"page.html", "page.redacted.html", "page.restored.html"},
+		{"Makefile", "Makefile.redacted", "Makefile.restored"},
+		{".env", ".env.redacted", ".env.restored"},
+	} {
+		content := "<b>Acme</b>, acme;ACME\n"
+		in := write(t, filepath.Join(dir, c.in), content)
+		out, _, err := kviar(in)
+		if want := filepath.Join(dir, c.redacted); err != nil || strings.TrimSpace(out) != want {
+			t.Errorf("%s: err = %v, wrote %q, want %q", c.in, err, out, want)
+			continue
+		}
+		if red := read(t, filepath.Join(dir, c.redacted)); strings.Contains(lowerASCII(red), "acme") {
+			t.Errorf("%s: not redacted: %q", c.in, red)
+		}
+		out, _, err = kviar("-r", filepath.Join(dir, c.redacted))
+		if want := filepath.Join(dir, c.restored); err != nil || strings.TrimSpace(out) != want {
+			t.Errorf("%s: restore err = %v, wrote %q, want %q", c.in, err, out, want)
+			continue
+		}
+		if got, want := read(t, filepath.Join(dir, c.restored)), "<b>Acme</b>, Acme;Acme\n"; got != want {
+			t.Errorf("%s: restored %q, want %q", c.in, got, want)
+		}
+	}
+}
+
+// tree reads every file below root into a map from relative path to content.
+func tree(t *testing.T, root string) map[string]string {
+	t.Helper()
+	files := map[string]string{}
+	err := filepath.WalkDir(root, func(path string, d os.DirEntry, err error) error {
+		if err != nil || d.IsDir() {
+			return err
+		}
+		rel, err := filepath.Rel(root, path)
+		files[rel] = read(t, path)
+		return err
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return files
+}
+
+func TestDirectory(t *testing.T) {
+	newHome(t, "Acme")
+	dir := t.TempDir()
+	src := filepath.Join(dir, "proj")
+	png := "\x89PNG\r\n\x1a\n\x00\x00\x00\rAcme 10.0.0.1"
+	for name, content := range map[string]string{
+		"notes.md":                        "Acme notes\n",
+		filepath.Join("sub", "hosts.csv"): "host,ip\r\nacme,10.0.0.1\r\n",
+		filepath.Join(".hidden", "x.txt"): "hidden Acme\n",
+		"logo.png":                        png,
+		filepath.Join("sub", "deep", "e"): "",
+	} {
+		os.MkdirAll(filepath.Dir(filepath.Join(src, name)), 0o755)
+		write(t, filepath.Join(src, name), content)
+	}
+	original := tree(t, src)
+	os.MkdirAll(filepath.Join(src, ".git", "objects"), 0o755)
+	write(t, filepath.Join(src, ".git", "objects", "ab"), "\x00Acme blob")
+	write(t, filepath.Join(src, ".git", "HEAD"), "ref: refs/heads/main\n")
+	out := filepath.Join(dir, "proj.redacted")
+
+	stdout, report, err := kviar("-v", "-i", src+string(filepath.Separator))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.TrimSpace(stdout) != out {
+		t.Errorf("stdout = %q, want %q", stdout, out)
+	}
+	red := tree(t, out)
+	if len(red) != len(original) {
+		t.Errorf("the copy should hold every file but .git, hidden ones too: got %v", red)
+	}
+	for _, name := range []string{"notes.md", filepath.Join("sub", "hosts.csv"), filepath.Join(".hidden", "x.txt")} {
+		if regexp.MustCompile(`(?i)acme|10\.0\.0\.1`).MatchString(red[name]) || !tokenRe.MatchString(red[name]) {
+			t.Errorf("%s not redacted: %q", name, red[name])
+		}
+	}
+	if red["logo.png"] != png {
+		t.Errorf("a binary file should be copied unchanged, got %q", red["logo.png"])
+	}
+	wantReport := "     3  Acme\n     1  (IPv4 addresses)\n     4  total\n" +
+		"     -  .git (skipped, git data)\n" +
+		"     -  logo.png (copied unchanged, not text)\n"
+	if !strings.HasSuffix(report, wantReport) {
+		t.Errorf("-v report:\n got %q\nwant suffix %q", report, wantReport)
+	}
+	if got := tree(t, src); got["notes.md"] != original["notes.md"] {
+		t.Error("the source tree was modified")
+	}
+
+	fails(t, "output exists", src)
+	ok(t, "-f", "-i", src)
+
+	ok(t, "-r", "-i", out)
+	restored := tree(t, filepath.Join(dir, "proj.restored"))
+	for name, want := range original {
+		want = strings.ReplaceAll(want, "acme,", "Acme,")
+		if restored[name] != want {
+			t.Errorf("%s restored as %q, want %q", name, restored[name], want)
+		}
+	}
+	if len(restored) != len(original) {
+		t.Errorf("restored %d files, want %d", len(restored), len(original))
+	}
 }
 
 func TestHelp(t *testing.T) {
@@ -317,6 +440,78 @@ func TestIPs(t *testing.T) {
 	newHome(t) // -i needs no word list
 	if red := roundTrip(t, dir, "iponly", "Only 172.16.4.20 here.\n", "-i"); strings.Contains(red, "172.16.4.20") {
 		t.Errorf("-i alone did not scramble: %q", red)
+	}
+}
+
+func TestFilter(t *testing.T) {
+	newHome(t, "Acme")
+	// CRLF, LF and a last line without newline must all come back unchanged.
+	const input = "Call Acme at 10.1.2.3\r\nacme again\nlast line, Acme"
+
+	red, stderr, err := pipe(input, "-i", "-v")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !regexp.MustCompile(`^Call KV_[0-9a-f]{8} at [0-9.]+\r\nKV_[0-9a-f]{8} again\nlast line, KV_[0-9a-f]{8}$`).MatchString(red) ||
+		strings.Contains(red, "10.1.2.3") {
+		t.Errorf("stdout should hold only the redacted text, got %q", red)
+	}
+	wantReport := "     3  Acme\n     1  (IPv4 addresses)\n     4  total\n"
+	if !strings.HasSuffix(stderr, wantReport) {
+		t.Errorf("-v report should go to stderr without a file header:\n got %q\nwant %q", stderr, wantReport)
+	}
+
+	// "-" is standard input too, and restore works in a pipe.
+	back, _, err := pipe(red, "-r", "-i", "-")
+	if want := strings.Replace(input, "acme", "Acme", 1); err != nil || back != want {
+		t.Errorf("restore through a pipe: err = %v\n got %q\nwant %q", err, back, want)
+	}
+
+	if out, _, err := pipe(""); err != nil || out != "" {
+		t.Errorf("empty input: err = %v, out = %q", err, out)
+	}
+	if _, _, err := pipe("A\x00c\x00m\x00e\x00"); !errors.Is(err, errNotText) {
+		t.Errorf("NUL bytes on stdin: got %v, want errNotText", err)
+	}
+}
+
+func TestBrokenPipeIsNotAFailure(t *testing.T) {
+	closed := &os.PathError{Op: "write", Path: "/dev/stdout", Err: syscall.Errno(232)} // Windows: the pipe is being closed
+	if !brokenPipe(closed) || !brokenPipe(syscall.EPIPE) || brokenPipe(errNotText) {
+		t.Error("brokenPipe should accept closed-pipe errors and nothing else")
+	}
+}
+
+// A filter in a pipeline must emit each line as it arrives, not at end of input.
+func TestFilterStreams(t *testing.T) {
+	newHome(t, "Acme")
+	inR, inW := io.Pipe()
+	outR, outW := io.Pipe()
+	go func() { outW.CloseWithError(run(nil, inR, outW, io.Discard)) }()
+
+	lines := make(chan string)
+	go func() {
+		sc := bufio.NewScanner(outR)
+		for sc.Scan() {
+			lines <- sc.Text()
+		}
+		close(lines)
+	}()
+
+	for _, in := range []string{"first Acme", "second Acme"} {
+		io.WriteString(inW, in+"\n") // standard input stays open
+		select {
+		case got := <-lines:
+			if !tokenRe.MatchString(got) || strings.Contains(got, "Acme") {
+				t.Errorf("line %q came out as %q", in, got)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatalf("no output for %q while standard input is still open", in)
+		}
+	}
+	inW.Close()
+	if _, more := <-lines; more {
+		t.Error("unexpected extra output")
 	}
 }
 

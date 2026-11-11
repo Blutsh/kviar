@@ -1,4 +1,4 @@
-*.redacted.txt
-*.restored.txt
+*.redacted*
+*.restored*
 /kviar
 /kviar.exe

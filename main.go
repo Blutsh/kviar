@@ -1,11 +1,13 @@
-// Command kviar redacts listed words (and optionally IPv4 addresses) in .txt
-// files, replacing them with tokens that can be restored later.
+// Command kviar redacts listed words (and optionally IPv4 addresses) in text
+// files and directory trees, replacing them with tokens that can be restored
+// later.
 //
 // Everything is byte-oriented and ASCII-only on purpose: the same word gives
 // the same token on every machine, whatever the locale.
 package main
 
 import (
+	"bufio"
 	"bytes"
 	"crypto/rand"
 	"crypto/sha256"
@@ -21,32 +23,51 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"syscall"
 )
 
 const prefix = "KV_"
 
-const usage = `Usage: kviar [-v] [-r] [-i] [-f] [-s SCOPE]... [-w WORDFILE]... FILE.txt...
+const usage = `Usage: kviar [-v] [-r] [-i] [-f] [-s SCOPE]... [-w WORDFILE]... [FILE|DIR...]
 
-Redact listed words in FILE.txt into FILE.redacted.txt, or restore them.
+Redact listed words in text files, or restore them.
+  FILE  any text file: notes.md is written to notes.redacted.md
+  DIR   the whole tree, except .git, is copied to DIR.redacted with its
+        text files redacted. Files that are not text (images, PDF,
+        .docx...) are copied UNCHANGED, so they are not redacted.
+Without FILE, or with -, filter standard input to standard output.
 
-  -r           restore (writes FILE.restored.txt); pass the same -i/-s/-w as when redacting
+  -r           restore: FILE.redacted.md gives FILE.restored.md, DIR.redacted
+               gives DIR.restored; pass the same -i/-s/-w as when redacting
   -i           also scramble IPv4 addresses into other IPv4 addresses
-  -v           print hits per word on stderr
+  -v           print hits per word on stderr, and the files not redacted
   -s SCOPE     also load $KVIAR_HOME/SCOPE (repeatable)
   -w WORDFILE  also load this word file (repeatable)
-  -f           overwrite an existing output file
+  -f           overwrite existing output files
   -h           show this help
 
 $KVIAR_HOME/default is always loaded when present.
 KVIAR_HOME defaults to ~/.kviar (currently: %s).
+
+Examples:
+  kviar -v -i -s clientA notes.txt
+      Redact with the default and clientA lists, scramble IPs and print
+      the hit counts. Writes notes.redacted.txt.
+  kviar -v projectX
+      Redact every text file below projectX into projectX.redacted.
+  grep prod hosts.txt | kviar -i | sort
+      The same as a filter: redacted text goes to standard output.
 `
 
-var errUsage = errors.New("usage")
+var (
+	errUsage   = errors.New("usage")
+	errNotText = errors.New("not UTF-8/ASCII text (NUL bytes found, UTF-16?)")
+)
 
 func main() {
-	err := run(os.Args[1:], os.Stdout, os.Stderr)
+	err := run(os.Args[1:], os.Stdin, os.Stdout, os.Stderr)
 	switch {
-	case err == nil:
+	case err == nil, brokenPipe(err):
 	case errors.Is(err, errUsage):
 		os.Exit(2)
 	default:
@@ -55,7 +76,15 @@ func main() {
 	}
 }
 
-func run(args []string, stdout, stderr io.Writer) error {
+// brokenPipe reports whether err means that whoever was reading our output
+// went away, as in "kviar | head". That is not a failure. Unix ends the
+// process with SIGPIPE before this is reached; Windows returns an error.
+func brokenPipe(err error) bool {
+	const windowsBrokenPipe, windowsNoData = syscall.Errno(109), syscall.Errno(232)
+	return errors.Is(err, syscall.EPIPE) || errors.Is(err, windowsBrokenPipe) || errors.Is(err, windowsNoData)
+}
+
+func run(args []string, stdin io.Reader, stdout, stderr io.Writer) error {
 	home := os.Getenv("KVIAR_HOME")
 	if home == "" {
 		dir, err := os.UserHomeDir()
@@ -86,11 +115,6 @@ func run(args []string, stdout, stderr io.Writer) error {
 		}
 		return errUsage
 	}
-	if fl.NArg() == 0 {
-		fl.Usage()
-		return errUsage
-	}
-
 	key, err := loadKey(home, !restore, stderr)
 	if err != nil {
 		return err
@@ -103,33 +127,33 @@ func run(args []string, stdout, stderr io.Writer) error {
 		return fmt.Errorf("nothing to redact: fill %s, or pass -s, -w or -i", filepath.Join(home, "default"))
 	}
 
-	for _, path := range fl.Args() {
-		if !strings.HasSuffix(path, ".txt") {
-			return fmt.Errorf("only .txt files are supported: %s", path)
-		}
-		data, err := os.ReadFile(path)
-		if err != nil {
-			return err
-		}
-		if bytes.IndexByte(data, 0) >= 0 {
-			return fmt.Errorf("not UTF-8/ASCII text (NUL bytes found, UTF-16?): %s", path)
-		}
-
-		base := strings.TrimSuffix(path, ".txt")
-		out := base + ".redacted.txt"
-		if restore {
-			out = strings.TrimSuffix(base, ".redacted") + ".restored.txt"
-		}
-
+	operands := fl.Args()
+	if len(operands) == 0 {
+		operands = []string{"-"}
+	}
+	for _, path := range operands {
 		e := newEngine(words, key, restore, ips)
-		if err := writeFile(out, e.apply(string(data)), force); err != nil {
-			return err
+		if path == "-" {
+			if err := e.filter("standard input", stdin, stdout); err != nil {
+				return err
+			}
+		} else {
+			convert := e.file
+			if info, err := os.Stat(path); err == nil && info.IsDir() {
+				convert = e.dir
+			}
+			out, err := convert(path, force)
+			if err != nil {
+				return err
+			}
+			fmt.Fprintln(stdout, out)
 		}
 		if verbose {
-			fmt.Fprintf(stderr, "%s:\n", path)
+			if path != "-" {
+				fmt.Fprintf(stderr, "%s:\n", path)
+			}
 			e.report(stderr)
 		}
-		fmt.Fprintln(stdout, out)
 	}
 	return nil
 }
@@ -139,8 +163,9 @@ func isFile(path string) bool {
 	return err == nil && info.Mode().IsRegular()
 }
 
-// writeFile refuses to replace an existing file unless force is set.
-func writeFile(path, data string, force bool) error {
+// writeFile copies r into path. It refuses to replace an existing file
+// unless force is set.
+func writeFile(path string, r io.Reader, force bool) error {
 	mode := os.O_WRONLY | os.O_CREATE | os.O_EXCL
 	if force {
 		mode = os.O_WRONLY | os.O_CREATE | os.O_TRUNC
@@ -152,7 +177,7 @@ func writeFile(path, data string, force bool) error {
 	if err != nil {
 		return err
 	}
-	if _, err := f.WriteString(data); err != nil {
+	if _, err := io.Copy(f, r); err != nil {
 		f.Close()
 		return err
 	}
@@ -302,6 +327,8 @@ type engine struct {
 	hits    []int         // per entry of words
 	ip      *[4][256]byte // nil unless IPs are scrambled
 	ipHits  int
+
+	unredacted []string // files a directory run copied unchanged or skipped
 }
 
 func newEngine(words []word, key string, restore, ips bool) *engine {
@@ -319,13 +346,146 @@ func newEngine(words []word, key string, restore, ips bool) *engine {
 	return e
 }
 
-// apply redacts s, or restores it by undoing the two steps in reverse order.
+// outName names the output for path. ".redacted", or ".restored" in place of
+// ".redacted", goes before a file's extension (notes.md, notes.redacted.md,
+// notes.restored.md), or at the end of a directory or of a file name without
+// extension (Makefile.redacted, .env.redacted).
+func outName(path string, restore, isDir bool) string {
+	ext := filepath.Ext(path)
+	if isDir || ext == ".redacted" || ext == filepath.Base(path) {
+		ext = ""
+	}
+	stem := strings.TrimSuffix(path, ext)
+	if !restore {
+		return stem + ".redacted" + ext
+	}
+	return strings.TrimSuffix(stem, ".redacted") + ".restored" + ext
+}
+
+// file redacts or restores one text file into a new file next to it, and
+// returns the name of the file it wrote.
+func (e *engine) file(path string, force bool) (string, error) {
+	out := outName(path, e.restore, false)
+	_, err := e.convert(path, out, force, false)
+	return out, err
+}
+
+// dir copies the tree at root to a new directory next to it, redacting or
+// restoring its text files and copying the others unchanged, and returns the
+// name of that directory. .git, symbolic links and other special files are
+// skipped.
+func (e *engine) dir(root string, force bool) (string, error) {
+	root, err := filepath.Abs(root) // so that "." gets a sibling, not a subdirectory
+	if err != nil {
+		return "", err
+	}
+	out := outName(root, e.restore, true)
+	err = os.Mkdir(out, 0o755)
+	if errors.Is(err, fs.ErrExist) && force {
+		err = nil
+	}
+	if errors.Is(err, fs.ErrExist) {
+		return "", fmt.Errorf("output exists (use -f to overwrite): %s", out)
+	}
+	if err != nil {
+		return "", err
+	}
+	err = filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if path == out { // only possible when root is a volume root
+			return fs.SkipDir
+		}
+		rel, err := filepath.Rel(root, path)
+		if err != nil {
+			return err
+		}
+		dst := filepath.Join(out, rel)
+		switch {
+		case d.Name() == ".git" && path != root: // history would leak the originals
+			e.unredacted = append(e.unredacted, rel+" (skipped, git data)")
+			if d.IsDir() {
+				return fs.SkipDir
+			}
+			return nil
+		case d.IsDir():
+			return os.MkdirAll(dst, 0o755)
+		case !d.Type().IsRegular():
+			e.unredacted = append(e.unredacted, rel+" (skipped, not a regular file)")
+			return nil
+		}
+		text, err := e.convert(path, dst, force, true)
+		if err == nil && !text {
+			e.unredacted = append(e.unredacted, rel+" (copied unchanged, not text)")
+		}
+		return err
+	})
+	return out, err
+}
+
+// convert redacts or restores src into dst. A file with a NUL byte in its
+// first 8000 bytes is not text, as git decides: it is copied unchanged when
+// copyBinary is set, and refused otherwise. text says which case it was.
+func (e *engine) convert(src, dst string, force, copyBinary bool) (text bool, err error) {
+	in, err := os.Open(src)
+	if err != nil {
+		return false, err
+	}
+	defer in.Close()
+	br := bufio.NewReaderSize(in, 8192)
+	if head, _ := br.Peek(8000); bytes.IndexByte(head, 0) >= 0 {
+		if !copyBinary {
+			return false, fmt.Errorf("%s: %w", src, errNotText)
+		}
+		return false, writeFile(dst, br, force)
+	}
+	var buf strings.Builder
+	if err := e.filter(src, br, &buf); err != nil {
+		return true, err
+	}
+	return true, writeFile(dst, strings.NewReader(buf.String()), force)
+}
+
+// filter copies r to w through the engine one line at a time, so that kviar
+// can sit in a pipeline. Output is flushed whenever the input runs dry.
+// name says what r is in error messages.
+func (e *engine) filter(name string, r io.Reader, w io.Writer) error {
+	br, bw := bufio.NewReader(r), bufio.NewWriter(w)
+	for {
+		line, err := br.ReadString('\n')
+		if strings.IndexByte(line, 0) >= 0 {
+			return fmt.Errorf("%s: %w", name, errNotText)
+		}
+		if _, werr := bw.WriteString(e.apply(line)); werr != nil {
+			return werr
+		}
+		if br.Buffered() == 0 {
+			if werr := bw.Flush(); werr != nil {
+				return werr
+			}
+		}
+		if err == io.EOF {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+	}
+}
+
+// apply redacts one line, or restores it by undoing the two steps in
+// reverse order. No pattern spans lines, so this equals doing the whole text.
 func (e *engine) apply(s string) string {
 	if e.ip != nil && e.restore {
 		s = e.scramble(s)
 	}
+	low := lowerASCII(s)
 	for i := range e.words {
-		s = e.replace(s, i)
+		if strings.Contains(low, e.words[i].pat) {
+			s = e.replace(s, low, i)
+			low = lowerASCII(s)
+		}
 	}
 	if e.ip != nil && !e.restore {
 		s = e.scramble(s)
@@ -333,12 +493,11 @@ func (e *engine) apply(s string) string {
 	return s
 }
 
-// replace substitutes every occurrence of word i in s, ignoring ASCII case.
-// When redacting, a hit must not continue a word on either side. When
-// restoring, tokens are replaced wherever they appear.
-func (e *engine) replace(s string, i int) string {
+// replace substitutes every occurrence of word i in s, ignoring ASCII case;
+// low is s lowercased. When redacting, a hit must not continue a word on
+// either side. When restoring, tokens are replaced wherever they appear.
+func (e *engine) replace(s, low string, i int) string {
 	w := e.words[i]
-	low := lowerASCII(s)
 	var out strings.Builder
 	copied, start := 0, 0
 	for {
@@ -401,7 +560,8 @@ func (e *engine) scramble(s string) string {
 	return out.String()
 }
 
-// report prints the hits per word, highest first, then the total.
+// report prints the hits per word, highest first, then the total, then the
+// files a directory run did not redact.
 func (e *engine) report(w io.Writer) {
 	type row struct {
 		hits int
@@ -428,4 +588,7 @@ func (e *engine) report(w io.Writer) {
 		fmt.Fprintf(w, "%6d  %s\n", r.hits, r.name)
 	}
 	fmt.Fprintf(w, "%6d  total\n", total)
+	for _, s := range e.unredacted {
+		fmt.Fprintf(w, "%6s  %s\n", "-", s)
+	}
 }

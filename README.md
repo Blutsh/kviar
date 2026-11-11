@@ -1,35 +1,51 @@
 # kviar
 
-Redact listed words (and optionally IPv4 addresses) in `.txt` files, reversibly.
+Redact listed words (and optionally IPv4 addresses) in text files and whole directories, reversibly.
 
 ## Help
 
 ```
-Usage: kviar [-v] [-r] [-i] [-f] [-s SCOPE]... [-w WORDFILE]... FILE.txt...
+Usage: kviar [-v] [-r] [-i] [-f] [-s SCOPE]... [-w WORDFILE]... [FILE|DIR...]
 
-Redact listed words in FILE.txt into FILE.redacted.txt, or restore them.
+Redact listed words in text files, or restore them.
+  FILE  any text file: notes.md is written to notes.redacted.md
+  DIR   the whole tree, except .git, is copied to DIR.redacted with its
+        text files redacted. Files that are not text (images, PDF,
+        .docx...) are copied UNCHANGED, so they are not redacted.
+Without FILE, or with -, filter standard input to standard output.
 
-  -r           restore (writes FILE.restored.txt); pass the same -i/-s/-w as when redacting
+  -r           restore: FILE.redacted.md gives FILE.restored.md, DIR.redacted
+               gives DIR.restored; pass the same -i/-s/-w as when redacting
   -i           also scramble IPv4 addresses into other IPv4 addresses
-  -v           print hits per word on stderr
+  -v           print hits per word on stderr, and the files not redacted
   -s SCOPE     also load $KVIAR_HOME/SCOPE (repeatable)
   -w WORDFILE  also load this word file (repeatable)
-  -f           overwrite an existing output file
+  -f           overwrite existing output files
   -h           show this help
 
 $KVIAR_HOME/default is always loaded when present.
 KVIAR_HOME defaults to ~/.kviar.
+
+Examples:
+  kviar -v -i -s clientA notes.txt
+      Redact with the default and clientA lists, scramble IPs and print
+      the hit counts. Writes notes.redacted.txt.
+  kviar -v projectX
+      Redact every text file below projectX into projectX.redacted.
+  grep prod hosts.txt | kviar -i | sort
+      The same as a filter: redacted text goes to standard output.
 ```
 
 ## Setup
 
 ```bash
-git clone https://github.com/Blutsh/kviar.git && cd kviar
-go build                                        # then put this folder on your PATH, or use: go install
+go install github.com/Blutsh/kviar@latest       # installs to ~/go/bin, which must be on your PATH
 mkdir -p ~/.kviar
 printf 'Acme\nJohn Smith\n' > ~/.kviar/default  # words to redact, one per line
 kviar -v notes.txt                              # writes notes.redacted.txt
 kviar -r notes.redacted.txt                     # writes notes.restored.txt
+kviar -v projectX/                              # writes projectX.redacted/
+grep prod hosts.txt | kviar -i | sort           # or as a filter in a pipeline
 ```
 
-Needs Go 1.21+ to build, nothing to run. The first run creates `~/.kviar/key`; back it up, restore needs it.
+Needs Go 1.21+ to install, nothing to run. The first run creates `~/.kviar/key`; back it up, restore needs it.
