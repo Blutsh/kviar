@@ -48,4 +48,6 @@ kviar -v projectX/                              # writes projectX.redacted/
 grep prod hosts.txt | kviar -i | sort           # or as a filter in a pipeline
 ```
 
-Needs Go 1.21+ to install, nothing to run. The first run creates `~/.kviar/key`; back it up, restore needs it.
+`go install` needs Go 1.21+. Without Go, download a prebuilt binary for Linux, macOS or Windows from the [releases page](https://github.com/Blutsh/kviar/releases) and put it on your PATH. Nothing else is needed to run.
+
+The first run creates `~/.kviar/key`; back it up, restore needs it.
